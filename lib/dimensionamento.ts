@@ -52,7 +52,9 @@ export type OrigemItem =
   | "edital+catalogo"
   | "manual"
   | "assistente"
-  | "calculado";
+  | "calculado"
+  | "planilha_aberta"
+  | "planilha_aberta_comercial";
 
 const GRUPO_LEGADO: Record<string, GrupoCusto> = {
   EXAMES: "EXAME",

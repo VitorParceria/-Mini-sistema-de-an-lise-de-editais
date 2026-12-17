@@ -2,10 +2,12 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import Nav from "@/components/Nav";
 import ChatEditalModal from "@/components/ChatEditalModal";
-import { KANBAN_COLUNAS } from "@/lib/kanban-colunas";
+import { KANBAN_COLUNAS, labelDoStatus } from "@/lib/kanban-colunas";
+import { etapaDoStatus } from "@/lib/bid-workflow";
 
 const COLUMNS = KANBAN_COLUNAS.map((c) => ({
   id: c.slug,
@@ -24,8 +26,8 @@ type Bid = {
   description?: string | null;
   client_id: string;
   status: string;
-  estimated_value: number;
-  deadline: string;
+  estimated_value: number | null;
+  deadline: string | null;
   clients?: Client;
 };
 
@@ -40,7 +42,19 @@ function normalizeStatus(raw: string | null | undefined): string {
   return COLUMNS.some((c) => c.id === id) ? id : "a_fazer";
 }
 
+function diaDoPrazo(prazo: string | null) {
+  return prazo?.match(/^\d{4}-\d{2}-\d{2}/)?.[0] ?? "";
+}
+
+function formatarPrazo(prazo: string | null) {
+  const dia = diaDoPrazo(prazo);
+  if (!dia) return "—";
+  const [ano, mes, data] = dia.split("-");
+  return `${data}/${mes}/${ano}`;
+}
+
 export default function EditaisKanbanPage() {
+  const router = useRouter();
   const supabase = createClient();
   const [bids, setBids] = useState<Bid[]>([]);
   const [clients, setClients] = useState<Client[]>([]);
@@ -55,9 +69,7 @@ export default function EditaisKanbanPage() {
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [clientId, setClientId] = useState("");
-  const [status, setStatus] = useState("a_fazer");
-  const [estimatedValue, setEstimatedValue] = useState("");
-  const [deadline, setDeadline] = useState("");
+  const [status, setStatus] = useState("analise_inicial");
   const [mainFile, setMainFile] = useState<File | null>(null);
   const [annexFiles, setAnnexFiles] = useState<File[]>([]);
   const [formLoading, setFormLoading] = useState(false);
@@ -92,7 +104,7 @@ export default function EditaisKanbanPage() {
       if (withJoin.error) {
         const plain = await supabase.from("bids").select("*");
         if (plain.error) {
-          setErrorMsg(`Não foi possível carregar os editais: ${plain.error.message}`);
+          setErrorMsg(`Não foi possível carregar as oportunidades: ${plain.error.message}`);
         } else {
           bidsData = plain.data as Bid[];
         }
@@ -205,15 +217,20 @@ export default function EditaisKanbanPage() {
       return;
     }
 
-    if (mainFile && !mainFile.name.toLowerCase().endsWith(".pdf")) {
-      setErrorMsg("O documento principal precisa ser um arquivo PDF.");
-      return;
+    if (mainFile) {
+      const ext = mainFile.name.split(".").pop()?.toLowerCase() || "";
+      if (!["pdf", "doc", "docx", "xls", "xlsx"].includes(ext)) {
+        setErrorMsg(
+          "Documento principal inválido. Use PDF, DOC, DOCX, XLS ou XLSX."
+        );
+        return;
+      }
     }
 
     const totalFiles = annexFiles.length + (mainFile ? 1 : 0);
 
     if (totalFiles > 10) {
-      setErrorMsg("VocÃª pode enviar no mÃ¡ximo 10 documentos por edital.");
+      setErrorMsg("Você pode enviar no máximo 10 documentos por oportunidade.");
       return;
     }
 
@@ -241,8 +258,6 @@ export default function EditaisKanbanPage() {
       formData.append("description", description.trim());
       formData.append("client_id", clientId);
       formData.append("status", status);
-      formData.append("estimated_value", estimatedValue || "0");
-      formData.append("deadline", deadline || "");
 
       if (mainFile) {
         formData.append("mainFile", mainFile);
@@ -261,25 +276,30 @@ export default function EditaisKanbanPage() {
 
       if (!response.ok) {
         throw new Error(
-          result.error || result.message || "NÃ£o foi possÃ­vel cadastrar o edital."
+          result.error || result.message || "Não foi possível cadastrar a oportunidade."
         );
       }
 
       setTitle("");
       setDescription("");
       setClientId("");
-      setStatus("a_fazer");
-      setEstimatedValue("");
-      setDeadline("");
+      setStatus("analise_inicial");
       setMainFile(null);
       setAnnexFiles([]);
       setShowNewClientInput(false);
       setModalOpen(false);
 
+      const novoId =
+        typeof result.editalId === "string" ? result.editalId : null;
+      if (novoId) {
+        router.push(`/oportunidades/${novoId}?primeira=1`);
+        return;
+      }
+
       await loadData(false);
     } catch (err: unknown) {
       const msg =
-        err instanceof Error ? err.message : "Erro ao cadastrar edital.";
+        err instanceof Error ? err.message : "Erro ao cadastrar a oportunidade.";
 
       setErrorMsg(msg);
     } finally {
@@ -294,8 +314,8 @@ export default function EditaisKanbanPage() {
     setEditDescription(bid.description || "");
     setEditClientId(bid.client_id || "");
     setEditStatus(normalizeStatus(bid.status));
-    setEditEstimatedValue(bid.estimated_value ? String(bid.estimated_value) : "");
-    setEditDeadline(bid.deadline ? bid.deadline.split("T")[0] : "");
+    setEditEstimatedValue(bid.estimated_value == null ? "" : String(bid.estimated_value));
+    setEditDeadline(diaDoPrazo(bid.deadline));
     setEditModalOpen(true);
   }
 
@@ -306,6 +326,14 @@ export default function EditaisKanbanPage() {
       setErrorMsg("Preencha o título e selecione um cliente/órgão para atualizar.");
       return;
     }
+
+    const valorTexto = editEstimatedValue.trim();
+    const valor = valorTexto ? Number(valorTexto) : null;
+    if (valor !== null && (!Number.isFinite(valor) || valor < 0)) {
+      setErrorMsg("Informe um valor estimado válido e maior ou igual a zero.");
+      return;
+    }
+    const valorOriginal = editingBid.estimated_value == null ? null : Number(editingBid.estimated_value);
 
     setEditFormLoading(true);
     setErrorMsg(null);
@@ -318,8 +346,8 @@ export default function EditaisKanbanPage() {
           description: editDescription.trim() || null,
           client_id: editClientId,
           status: editStatus,
-          estimated_value: editEstimatedValue ? parseFloat(editEstimatedValue) : 0,
-          deadline: editDeadline || null,
+          ...(valor !== valorOriginal ? { estimated_value: valor } : {}),
+          ...(editDeadline !== diaDoPrazo(editingBid.deadline) ? { deadline: editDeadline || null } : {}),
         })
         .eq("id", editingBid.id);
 
@@ -331,7 +359,7 @@ export default function EditaisKanbanPage() {
       setEditingBid(null);
       await loadData(false);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Erro ao atualizar edital.";
+      const msg = err instanceof Error ? err.message : "Erro ao atualizar a oportunidade.";
       setErrorMsg(msg);
     } finally {
       setEditFormLoading(false);
@@ -348,7 +376,7 @@ export default function EditaisKanbanPage() {
       .select("id");
 
     if (error) {
-      setErrorMsg(`Não foi possível mover o edital: ${error.message}`);
+      setErrorMsg(`Não foi possível mover a oportunidade: ${error.message}`);
       return;
     }
 
@@ -362,11 +390,12 @@ export default function EditaisKanbanPage() {
     );
   }
 
-  const formatBRL = (val: number) => {
+  const formatBRL = (val: number | null) => {
+    if (val == null) return "—";
     return new Intl.NumberFormat("pt-BR", {
       style: "currency",
       currency: "BRL",
-    }).format(val || 0);
+    }).format(val);
   };
 
   const editaisFiltrados = bids.filter((bid) => {
@@ -394,10 +423,11 @@ export default function EditaisKanbanPage() {
           <header className="flex shrink-0 flex-col justify-between gap-4 md:flex-row md:items-end">
             <div>
               <h1 className="text-2xl font-bold tracking-tight text-slate-950 dark:text-white sm:text-3xl">
-                Editais & Kanban de Licitações
+                Oportunidades
               </h1>
               <p className="mt-2 text-sm leading-6 text-slate-600 dark:text-slate-400">
-                Acompanhe o progresso das oportunidades, prazos e propostas em tempo real.
+                Lista de oportunidades — abra o registro para o workflow Resumo →
+                Dimensionamento → Proposta.
               </p>
             </div>
 
@@ -408,7 +438,7 @@ export default function EditaisKanbanPage() {
               }}
               className="inline-flex items-center justify-center rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700"
             >
-              + Novo Edital
+              + Nova oportunidade
             </button>
           </header>
 
@@ -419,22 +449,27 @@ export default function EditaisKanbanPage() {
             <div className="w-full sm:w-80">
               <input
                 type="text"
-                placeholder="🔍 Buscar por edital, descrição ou órgão..."
+                placeholder="Buscar por título, descrição ou órgão..."
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
                 className="w-full px-4 py-2 text-sm bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500 text-slate-900 dark:text-white placeholder-slate-400"
               />
             </div>
 
-            <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
-              <label htmlFor="filtroStatusSelect" className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase">Filtrar Coluna:</label>
+            <div className="flex w-full items-center justify-end gap-2 sm:w-auto">
+              <label
+                htmlFor="filtroStatusSelect"
+                className="text-xs font-bold uppercase text-slate-500 dark:text-slate-400"
+              >
+                Etapa
+              </label>
               <select
                 id="filtroStatusSelect"
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value)}
-                className="px-3 py-2 text-xs font-semibold text-slate-800 dark:text-slate-200 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500"
+                className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
               >
-                <option value="TODOS">Todos os editais ({bids.length})</option>
+                <option value="TODOS">Todas ({bids.length})</option>
                 {COLUMNS.map((col) => (
                   <option key={col.id} value={col.id}>
                     {col.label}
@@ -446,109 +481,97 @@ export default function EditaisKanbanPage() {
 
           {loading ? (
             <div className="flex h-64 items-center justify-center text-slate-500 dark:text-slate-400">
-              Carregando Kanban...
+              Carregando oportunidades...
+            </div>
+          ) : editaisFiltrados.length === 0 ? (
+            <div className="flex h-48 items-center justify-center rounded-2xl border border-dashed border-slate-300 text-sm text-slate-500 dark:border-slate-700">
+              Nenhuma oportunidade neste filtro.
             </div>
           ) : (
-            <div className="flex flex-1 items-stretch gap-4 overflow-x-auto pb-6 min-w-0 h-[calc(100vh-320px)] min-h-[420px]">
-              {COLUMNS.map((col) => {
-                const columnBids = editaisFiltrados.filter((b) => normalizeStatus(b.status) === col.id);
-                return (
-                  <div
-                    key={col.id}
-                    className="flex h-full w-80 min-w-[320px] shrink-0 flex-col overflow-hidden rounded-2xl border border-slate-300/60 bg-slate-200/70 p-4 shadow-sm transition-colors dark:border-slate-700 dark:bg-slate-800/80"
-                  >
-                    <div className="flex shrink-0 items-center justify-between pb-3 border-b border-slate-300 dark:border-slate-700">
-                      <div className="flex min-w-0 items-center gap-2">
-                        <span
-                          className="h-3 w-3 shrink-0 rounded-full"
-                          style={{ backgroundColor: col.color }}
-                        />
-                        <h3 className="truncate font-bold text-sm text-slate-800 dark:text-slate-200">
-                          {col.label}
-                        </h3>
-                      </div>
-                      <span className="ml-2 shrink-0 rounded-full bg-slate-300/80 dark:bg-slate-700 px-2.5 py-0.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
-                        {columnBids.length}
-                      </span>
-                    </div>
-
-                    <div className="mt-3 flex-1 min-h-0 space-y-3 overflow-y-auto pr-1">
-                      {columnBids.length === 0 ? (
-                        <div className="flex h-24 items-center justify-center rounded-xl border border-dashed border-slate-300 dark:border-slate-700 text-xs text-slate-400">
-                          Sem editais
-                        </div>
-                      ) : (
-                        columnBids.map((bid) => (
-                          <Link
-                            key={bid.id}
-                            href={`/editais/${bid.id}`}
-                            className="group relative flex flex-col rounded-xl bg-white dark:bg-slate-900 p-4 shadow-sm border border-slate-200 dark:border-slate-800 hover:shadow-md hover:border-blue-300 dark:hover:border-blue-600 transition cursor-pointer"
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="min-w-0 flex-1 truncate text-[11px] font-bold text-blue-600 dark:text-blue-400 uppercase tracking-wide">
-                                {bid.clients?.name || "Cliente não informado"}
-                              </span>
-
-                              <button
-                                type="button"
-                                title="Editar Edital"
-                                onClick={(e) => openEditModal(bid, e)}
-                                className="shrink-0 rounded-md p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-blue-600 transition z-10"
-                              >
-                                ✏️
-                              </button>
-                            </div>
-
-                            <h4 className="font-semibold text-sm text-slate-900 dark:text-slate-100 mt-1 line-clamp-2 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition">
+            <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900">
+              <div className="overflow-x-auto">
+                <table className="min-w-full text-left text-sm">
+                  <thead className="border-b border-slate-200 bg-slate-50 text-xs font-bold uppercase tracking-wide text-slate-500 dark:border-slate-800 dark:bg-slate-800/80 dark:text-slate-400">
+                    <tr>
+                      <th className="px-4 py-3">Cliente</th>
+                      <th className="px-4 py-3">Título</th>
+                      <th className="px-4 py-3">Etapa</th>
+                      <th className="px-4 py-3">Valor</th>
+                      <th className="px-4 py-3">Prazo</th>
+                      <th className="px-4 py-3 text-right">Ações</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {editaisFiltrados.map((bid) => {
+                      const etapa = etapaDoStatus(bid.status);
+                      return (
+                        <tr
+                          key={bid.id}
+                          className="border-b border-slate-100 hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/50"
+                        >
+                          <td className="max-w-[10rem] truncate px-4 py-3 text-xs font-semibold uppercase text-blue-600 dark:text-blue-400">
+                            {bid.clients?.name || "—"}
+                          </td>
+                          <td className="px-4 py-3">
+                            <Link
+                              href={`/oportunidades/${bid.id}?aba=${etapa.aba}`}
+                              className="font-semibold text-slate-900 hover:text-blue-600 dark:text-white dark:hover:text-blue-400"
+                            >
                               {bid.title}
-                            </h4>
-
-                            {bid.description && (
-                              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 line-clamp-2">
+                            </Link>
+                            {bid.description ? (
+                              <p className="mt-0.5 line-clamp-1 text-xs text-slate-500">
                                 {bid.description}
                               </p>
-                            )}
-
-                            <div className="mt-3 flex items-center justify-between gap-2 border-t border-slate-100 dark:border-slate-800 pt-3 text-xs text-slate-500 dark:text-slate-400">
-                              <span className="min-w-0 truncate">{formatBRL(bid.estimated_value)}</span>
-                              {bid.deadline ? (
-                                <span className="shrink-0 font-medium text-slate-600 dark:text-slate-300">
-                                  📅 {new Date(bid.deadline).toLocaleDateString("pt-BR")}
-                                </span>
-                              ) : (
-                                <span className="shrink-0 text-[11px] text-slate-400">Data a definir</span>
-                              )}
-                            </div>
-
-                            <div className="mt-3 flex items-center gap-2 pt-2">
+                            ) : null}
+                          </td>
+                          <td className="px-4 py-3">
+                            <span className="inline-flex rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                              {etapa.label}
+                            </span>
+                            <p className="mt-0.5 text-[10px] text-slate-400">
+                              {labelDoStatus(normalizeStatus(bid.status))}
+                            </p>
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-3 tabular-nums text-slate-700 dark:text-slate-300">
+                            {formatBRL(bid.estimated_value)}
+                          </td>
+                          <td className="whitespace-nowrap px-4 py-3 text-slate-600 dark:text-slate-400">
+                            {formatarPrazo(bid.deadline)}
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="flex flex-wrap items-center justify-end gap-2">
+                              <Link
+                                href={`/oportunidades/${bid.id}?aba=${etapa.aba}`}
+                                className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
+                              >
+                                Abrir
+                              </Link>
                               <button
                                 type="button"
                                 onClick={(e) => {
                                   e.preventDefault();
-                                  e.stopPropagation();
                                   setSelectedBid(bid);
                                   setChatOpen(true);
                                 }}
-                                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-blue-50 dark:bg-blue-950/60 px-3 py-1.5 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900 transition z-10"
+                                className="rounded-lg bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 dark:bg-indigo-950/50 dark:text-indigo-300"
                               >
-                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
-                                </svg>
-                                Chat IA
+                                Chat
                               </button>
-
+                              <button
+                                type="button"
+                                onClick={(e) => openEditModal(bid, e)}
+                                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300"
+                              >
+                                Editar
+                              </button>
                               <select
                                 value={normalizeStatus(bid.status)}
-                                onClick={(e) => {
-                                  e.preventDefault();
-                                  e.stopPropagation();
-                                }}
                                 onChange={(e) => {
-                                  e.preventDefault();
-                                  e.stopPropagation();
                                   void updateBidStatus(bid.id, e.target.value);
                                 }}
-                                className="min-w-0 flex-1 truncate rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-2 py-1.5 text-[11px] font-medium text-slate-700 dark:text-slate-300 outline-none focus:border-blue-600 z-10 cursor-pointer"
+                                className="max-w-[8rem] truncate rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                                title="Status legado"
                               >
                                 {COLUMNS.map((c) => (
                                   <option key={c.id} value={c.id}>
@@ -557,13 +580,13 @@ export default function EditaisKanbanPage() {
                                 ))}
                               </select>
                             </div>
-                          </Link>
-                        ))
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
         </div>
@@ -574,19 +597,19 @@ export default function EditaisKanbanPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4">
           <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-slate-900 p-6 shadow-2xl text-slate-900 dark:text-slate-100 max-h-[90vh] overflow-y-auto border border-slate-200 dark:border-slate-800">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-4 mb-4">
-              <h3 className="font-bold text-lg text-slate-900 dark:text-white">Cadastrar Novo Edital</h3>
+              <h3 className="font-bold text-lg text-slate-900 dark:text-white">Nova oportunidade</h3>
               <button
                 onClick={() => setModalOpen(false)}
                 className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200"
               >
-                ✕
+                ?
               </button>
             </div>
 
             <form onSubmit={(e) => void handleCreateBid(e)} className="space-y-4">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Título do Edital *
+                  Título da oportunidade *
                 </label>
                 <input
                   type="text"
@@ -672,42 +695,14 @@ export default function EditaisKanbanPage() {
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Valor Estimado (R$)
-                  </label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={estimatedValue}
-                    onChange={(e) => setEstimatedValue(e.target.value)}
-                    placeholder="0.00"
-                    className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2.5 text-sm outline-none focus:border-blue-600 text-slate-900 dark:text-slate-100 placeholder-slate-400"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Data Limite / Prazo
-                  </label>
-                  <input
-                    type="date"
-                    value={deadline}
-                    onChange={(e) => setDeadline(e.target.value)}
-                    className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3.5 py-2.5 text-sm outline-none focus:border-blue-600 text-slate-900 dark:text-slate-100"
-                  />
-                </div>
-              </div>
-
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Documento principal do edital (PDF)
+                  Documento principal do bid (PDF, Word ou Excel)
                 </label>
 
                 <input
                   type="file"
-                  accept=".pdf,application/pdf"
+                  accept=".pdf,.doc,.docx,.xls,.xlsx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                   onChange={(e) => {
                     const file = e.target.files?.[0] || null;
                     setMainFile(file);
@@ -715,6 +710,13 @@ export default function EditaisKanbanPage() {
                   }}
                   className="block w-full text-xs text-slate-600 dark:text-slate-300 file:mr-3 file:rounded-xl file:border file:border-slate-300 file:bg-blue-50 file:px-4 file:py-2 file:text-xs file:font-semibold file:text-blue-700 hover:file:bg-blue-100"
                 />
+
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  Aceita o mesmo pacote que a operação recebe no bid (RFP em DOCX/PDF, RFI em XLS/XLSX, etc.).
+                </p>
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  A IA preenche o valor estimado e o prazo que encontrar nos documentos. Você pode revisar os campos depois de cadastrar.
+                </p>
 
                 {mainFile && (
                   <div className="mt-2 flex items-center justify-between rounded-lg border border-slate-200 bg-slate-100 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800">
@@ -776,7 +778,7 @@ export default function EditaisKanbanPage() {
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Status Inicial no Kanban
+                  Status inicial no Kanban
                 </label>
                 <select
                   value={status}
@@ -789,6 +791,9 @@ export default function EditaisKanbanPage() {
                     </option>
                   ))}
                 </select>
+                <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  Nova oportunidade abre direto na ficha com o guia da 1ª análise (padrão: Análise Inicial).
+                </p>
               </div>
 
               <div className="flex justify-end gap-3 pt-4 border-t border-slate-100 dark:border-slate-800">
@@ -804,7 +809,7 @@ export default function EditaisKanbanPage() {
                   disabled={formLoading}
                   className="rounded-xl bg-blue-600 px-5 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
                 >
-                  {formLoading ? "Salvando..." : "Salvar Edital"}
+                  {formLoading ? "Salvando..." : "Salvar oportunidade"}
                 </button>
               </div>
             </form>
@@ -817,19 +822,19 @@ export default function EditaisKanbanPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4">
           <div className="w-full max-w-lg rounded-2xl bg-white dark:bg-slate-900 p-6 shadow-2xl text-slate-900 dark:text-slate-100 max-h-[90vh] overflow-y-auto border border-slate-200 dark:border-slate-800">
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-4 mb-4">
-              <h3 className="font-bold text-lg text-slate-900 dark:text-white">Editar Edital</h3>
+              <h3 className="font-bold text-lg text-slate-900 dark:text-white">Editar oportunidade</h3>
               <button
                 onClick={() => setEditModalOpen(false)}
                 className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-slate-200"
               >
-                ✕
+                ?
               </button>
             </div>
 
             <form onSubmit={(e) => void handleUpdateBid(e)} className="space-y-4">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Título do Edital *
+                  Título da oportunidade *
                 </label>
                 <input
                   type="text"
@@ -879,6 +884,7 @@ export default function EditaisKanbanPage() {
                   </label>
                   <input
                     type="number"
+                    min="0"
                     step="0.01"
                     value={editEstimatedValue}
                     onChange={(e) => setEditEstimatedValue(e.target.value)}
@@ -929,7 +935,7 @@ export default function EditaisKanbanPage() {
                   disabled={editFormLoading}
                   className="rounded-xl bg-blue-600 px-5 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
                 >
-                  {editFormLoading ? "Atualizando..." : "Atualizar Edital"}
+                  {editFormLoading ? "Atualizando..." : "Atualizar oportunidade"}
                 </button>
               </div>
             </form>

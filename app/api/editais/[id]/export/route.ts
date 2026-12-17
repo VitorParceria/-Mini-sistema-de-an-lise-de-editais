@@ -8,6 +8,10 @@ import {
   type ItemExport,
   type ParametrosExport,
 } from "@/lib/exportDimensionamento";
+import {
+  carregarInsumosBid,
+  parametrosExportFromInsumos,
+} from "@/lib/aplicar-insumos-bid";
 
 export const runtime = "nodejs";
 
@@ -77,6 +81,18 @@ export async function POST(
       );
     }
 
+    // Prefere parâmetros confirmados/sugeridos do bid; body.parametros sobrescreve.
+    const insumos = await carregarInsumosBid(supabase, tenantId, editalId);
+    const doBid = parametrosExportFromInsumos(insumos);
+    const doBody = lerParametros(body.parametros);
+    const parametros: ParametrosExport = {
+      uf: doBody?.uf ?? doBid.uf ?? null,
+      convencao: doBody?.convencao ?? doBid.convencao ?? null,
+      despesas_pct: doBody?.despesas_pct ?? doBid.despesas_pct ?? null,
+      impostos_pct: doBody?.impostos_pct ?? doBid.impostos_pct ?? null,
+      lucro_pct: doBody?.lucro_pct ?? doBid.lucro_pct ?? null,
+    };
+
     const buffer = await gerarPlanilhaDimensionamento({
       titulo: typeof body.titulo === "string" ? body.titulo : null,
       valorEstimado:
@@ -84,7 +100,7 @@ export async function POST(
           ? Number(body.valorEstimado)
           : null,
       itens,
-      parametros: lerParametros(body.parametros),
+      parametros,
     });
 
     return new NextResponse(buffer as ArrayBuffer, {

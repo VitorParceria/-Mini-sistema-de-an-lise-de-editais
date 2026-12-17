@@ -133,12 +133,12 @@ export async function POST(request: Request) {
     const titulo = String(formData.get("title") || "").trim();
     const descricao = String(formData.get("description") || "").trim();
     const clienteId = String(formData.get("client_id") || "").trim();
-    const status = String(formData.get("status") || "a_fazer").trim();
+    const status = String(formData.get("status") || "analise_inicial").trim();
     const valorTexto = String(formData.get("estimated_value") || "").trim();
     const prazoTexto = String(formData.get("deadline") || "").trim();
 
     if (!titulo) {
-      return respostaErro("Informe o título do edital.", 400);
+      return respostaErro("Informe o título da oportunidade.", 400);
     }
 
     if (titulo.length > 500 || descricao.length > 10000) {
@@ -204,8 +204,14 @@ export async function POST(request: Request) {
       return respostaErro("Um ou mais anexos são inválidos.", 400);
     }
 
-    if (principal && obterExtensao(principal.name) !== "pdf") {
-      return respostaErro("O documento principal deve ser um PDF.", 400);
+    if (principal) {
+      const extPrincipal = obterExtensao(principal.name);
+      if (!TIPOS_PERMITIDOS[extPrincipal]) {
+        return respostaErro(
+          "Documento principal inválido. Use PDF, DOC, DOCX, XLS ou XLSX (como a Seguro recebe no bid).",
+          400
+        );
+      }
     }
 
     const arquivos = [
@@ -271,7 +277,7 @@ export async function POST(request: Request) {
         title: titulo,
         description: descricao || null,
         client_id: clienteId || null,
-        status: status || "a_fazer",
+        status: status || "analise_inicial",
         estimated_value: valorEstimado,
         deadline: prazo,
         tenant_id: tenantId,
@@ -282,7 +288,7 @@ export async function POST(request: Request) {
 
     if (erroCadastro || !novoEdital) {
       console.error("Erro ao cadastrar edital:", erroCadastro);
-      return respostaErro("Não foi possível cadastrar o edital.", 500);
+      return respostaErro("Não foi possível cadastrar a oportunidade.", 500);
     }
 
     editalId = novoEdital.id;
@@ -354,14 +360,16 @@ export async function POST(request: Request) {
 
     if (erroAtualizacao) {
       console.error("Erro ao atualizar caminho do PDF:", erroAtualizacao);
-      throw new Error("Não foi possível vincular o PDF principal ao edital.");
+      throw new Error(
+        "Não foi possível vincular o documento principal à oportunidade."
+      );
     }
 
     return NextResponse.json(
       {
         success: true,
         editalId,
-        message: "Edital cadastrado e documentos enviados com sucesso.",
+        message: "Oportunidade cadastrada e documentos enviados com sucesso.",
         quantidadeAnexos: documentosAnexos.length,
       },
       { status: 201 }
@@ -374,7 +382,7 @@ export async function POST(request: Request) {
     const mensagem =
       erro instanceof Error
         ? erro.message
-        : "Ocorreu um erro ao cadastrar o edital.";
+        : "Ocorreu um erro ao cadastrar a oportunidade.";
 
     return respostaErro(mensagem, 500);
   }

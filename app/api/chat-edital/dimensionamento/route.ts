@@ -5,6 +5,19 @@ import { createServerClient, type CookieOptions } from "@supabase/ssr";
 import { cookies } from "next/headers";
 import { getTenantId, deductAiCredit } from "@/lib/tenant";
 import { carregarContextoEdital } from "@/lib/contexto-edital";
+import { extrairESalvarBidPricingParams } from "@/lib/extrair-bid-pricing-params";
+import {
+  carregarInsumosBid,
+  enriquecerItensComInsumos,
+} from "@/lib/aplicar-insumos-bid";
+import { carregarPlanilhaAbertaDoBid } from "@/lib/carregar-planilha-aberta-bid";
+import { mesclarItensPlanilhaComIa } from "@/lib/parse-planilha-aberta";
+import {
+  FORMACAO_SEGURO_DEFAULT,
+  aplicarCamadaComercial,
+  calcularPrecoComercialMensal,
+} from "@/lib/formacao-comercial";
+import { camadaOptsFromAddons } from "@/lib/addons-comerciais";
 import {
   GRUPOS_VALIDOS,
   PERIODICIDADES_VALIDAS,
@@ -18,6 +31,14 @@ import {
   primeiroPrecoValido,
   totaisItens,
 } from "@/lib/dimensionamento";
+import {
+  type BriefingComercial,
+  briefingFallback,
+  extrairBriefingSalvo,
+  montarPromptBriefing,
+  normalizarBriefingComercial,
+  sinteseResumoEscopo,
+} from "@/lib/briefing-comercial";
 
 export const runtime = "nodejs";
 
@@ -333,6 +354,74 @@ async function extrairTrechoComIA(
   return parsed as ExtracaoIA;
 }
 
+async function gerarBriefingComercialIA(opts: {
+  apiKey: string;
+  titulo: string;
+  cliente?: string | null;
+  objetoIA: string;
+  lacunas: string[];
+  itens: ItemUniversal[];
+  trechoDocs: string;
+}): Promise<BriefingComercial | null> {
+  try {
+    const funcoes = [
+      ...new Set(
+        opts.itens
+          .filter((i) => i.grupo === "MAO_DE_OBRA")
+          .map((i) => String(i.funcao || i.item || i.nome || "").trim())
+          .filter(Boolean),
+      ),
+    ].slice(0, 20);
+
+    const itensResumo = opts.itens
+      .slice(0, 40)
+      .map((i) => {
+        const nome = String(i.item || i.nome || "").trim();
+        const grupo = String(i.grupo || "");
+        const qtd = i.quantidade != null ? ` qtd=${i.quantidade}` : "";
+        return `- [${grupo}] ${nome}${qtd}`;
+      })
+      .join("\n");
+
+    const model = new ChatOpenAI({
+      modelName: MODELO_EXTRACAO,
+      temperature: 0.25,
+      openAIApiKey: opts.apiKey,
+      modelKwargs: {
+        response_format: { type: "json_object" },
+      },
+    });
+
+    const resposta = await model.invoke(
+      montarPromptBriefing({
+        titulo: opts.titulo,
+        cliente: opts.cliente,
+        objetoIA: opts.objetoIA,
+        lacunas: opts.lacunas,
+        funcoesResumo: funcoes.join("; "),
+        itensResumo,
+        trechoDocs: opts.trechoDocs,
+      }),
+    );
+
+    const conteudo =
+      typeof resposta.content === "string"
+        ? resposta.content
+        : JSON.stringify(resposta.content);
+
+    const limpo = conteudo
+      .replace(/^```json\s*/i, "")
+      .replace(/^```\s*/i, "")
+      .replace(/```\s*$/i, "")
+      .trim();
+
+    return normalizarBriefingComercial(JSON.parse(limpo));
+  } catch (erro) {
+    console.error("Falha ao gerar briefing comercial:", erro);
+    return null;
+  }
+}
+
 function converterExtracao(
   extracao: ExtracaoIA,
   catalogo: CatalogItem[],
@@ -643,6 +732,7 @@ export async function GET(req: Request) {
     }
 
     const itens = extrairItensSalvos(salvo.itens);
+    const briefing = extrairBriefingSalvo(salvo.itens);
 
     const premissas =
       salvo.itens &&
@@ -659,6 +749,7 @@ export async function GET(req: Request) {
         versao: 1,
         resumo_escopo: salvo.resumo_escopo ?? "",
         premissas,
+        briefing_comercial: briefing,
         itens,
         totais: totaisItens(itens),
         valor_total_estimado:
@@ -794,6 +885,7 @@ export async function POST(req: Request) {
 
       if (existente) {
         const itens = extrairItensSalvos(existente.itens);
+        const briefing = extrairBriefingSalvo(existente.itens);
 
         return NextResponse.json({
           success: true,
@@ -802,6 +894,7 @@ export async function POST(req: Request) {
             estrategia: existente.resumo_escopo,
             resumo_escopo: existente.resumo_escopo,
             premissas: [],
+            briefing_comercial: briefing,
             itens,
             totais: totaisItens(itens),
             valor_total_estimado:
@@ -1013,7 +1106,151 @@ export async function POST(req: Request) {
       );
     }
 
-    const itensSelecionados = deduplicar(todosItens);
+    let itensSelecionados = deduplicar(todosItens);
+
+    // Planilha aberta (volumetria Seguro): postos + montante estruturados.
+    let usouPlanilhaAberta = false;
+    try {
+      const planilha = await carregarPlanilhaAbertaDoBid(
+        supabase,
+        editalId,
+        tenantId!,
+      );
+      if (planilha?.ok && planilha.itens.length > 0) {
+        itensSelecionados = mesclarItensPlanilhaComIa(
+          itensSelecionados,
+          planilha.itens,
+        );
+        // Só formação % aqui; add-ons vêm depois dos params do bid (#6).
+        const comercial = aplicarCamadaComercial(itensSelecionados, {
+          despesas_adm_pct: FORMACAO_SEGURO_DEFAULT.despesas_adm_pct,
+          impostos_pct: FORMACAO_SEGURO_DEFAULT.impostos_pct,
+          lucro_pct: FORMACAO_SEGURO_DEFAULT.lucro_pct,
+          totalPostos: planilha.totalPostos,
+        });
+        itensSelecionados = comercial.itens;
+        usouPlanilhaAberta = true;
+        alertas.push(
+          `Planilha aberta estruturada: ${planilha.posts.length} linhas, ${planilha.totalPostos} postos, custo ≈ R$ ${planilha.totalMontante.toLocaleString("pt-BR", { minimumFractionDigits: 2 })} (aba ${planilha.sheetName || "—"}).`,
+        );
+        alertas.push(
+          `Formação por dentro (sem add-ons ainda): ≈ R$ ${comercial.meta.preco_por_dentro.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}.`,
+        );
+        for (const a of planilha.avisos.slice(0, 3)) alertas.push(a);
+      }
+    } catch (planErr) {
+      console.error("Falha ao parsear planilha aberta:", planErr);
+      alertas.push(
+        "Não foi possível interpretar a planilha aberta de forma estruturada; seguiu só a IA.",
+      );
+    }
+
+    // Extrai/atualiza parâmetros do bid e aplica CCT + cargos/kits no dimensionamento.
+    let pricingParams: unknown = null;
+    try {
+      const pricing = await extrairESalvarBidPricingParams(supabase, {
+        tenantId: tenantId!,
+        bidId: editalId,
+        force: false,
+        titulo,
+      });
+      if (pricing.ok) {
+        pricingParams = pricing.params;
+        if (!pricing.skipped) {
+          alertas.push(
+            "Parâmetros de precificação (UF, CCT, encargos, funções) foram extraídos — confirme na seção do edital.",
+          );
+        }
+
+        if (usouPlanilhaAberta && pricing.params?.id) {
+          const patch = {
+            despesas_adm_pct:
+              pricing.params.despesas_adm_pct ??
+              FORMACAO_SEGURO_DEFAULT.despesas_adm_pct,
+            impostos_pct:
+              pricing.params.impostos_pct ??
+              FORMACAO_SEGURO_DEFAULT.impostos_pct,
+            lucro_pct:
+              pricing.params.lucro_pct ?? FORMACAO_SEGURO_DEFAULT.lucro_pct,
+          };
+          // Se IA não trouxe %, grava defaults calibrados no dossiê Unimed.
+          if (
+            pricing.params.despesas_adm_pct == null ||
+            pricing.params.impostos_pct == null ||
+            pricing.params.lucro_pct == null
+          ) {
+            await supabase
+              .from("bid_pricing_params")
+              .update(patch)
+              .eq("id", pricing.params.id);
+            pricingParams = { ...pricing.params, ...patch };
+            alertas.push(
+              `Formação por dentro calibrada (Unimed): DA ${patch.despesas_adm_pct}% + impostos ${patch.impostos_pct}% + lucro ${patch.lucro_pct}%.`,
+            );
+          }
+        }
+      } else {
+        alertas.push(
+          `Parâmetros de precificação não foram extraídos: ${pricing.error}`,
+        );
+      }
+
+      const insumos = await carregarInsumosBid(
+        supabase,
+        tenantId!,
+        editalId,
+      );
+      if (usouPlanilhaAberta) {
+        const totalPostos = itensSelecionados
+          .filter((i) => String(i.grupo || "").toUpperCase() === "MAO_DE_OBRA")
+          .reduce((s, i) => s + (Number(i.quantidade) || 0), 0);
+        const opts = camadaOptsFromAddons(insumos.params?.addons_comerciais, {
+          despesas_adm_pct:
+            insumos.params?.despesas_adm_pct ??
+            FORMACAO_SEGURO_DEFAULT.despesas_adm_pct,
+          impostos_pct:
+            insumos.params?.impostos_pct ??
+            FORMACAO_SEGURO_DEFAULT.impostos_pct,
+          lucro_pct:
+            insumos.params?.lucro_pct ?? FORMACAO_SEGURO_DEFAULT.lucro_pct,
+          totalPostos,
+        });
+        const comercialBid = aplicarCamadaComercial(itensSelecionados, opts);
+        itensSelecionados = comercialBid.itens;
+        alertas.push(
+          `Add-ons do bid: ≈ R$ ${comercialBid.meta.addons.toLocaleString("pt-BR", { minimumFractionDigits: 2 })} → comercial ≈ R$ ${comercialBid.meta.preco_comercial_mensal.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}.`,
+        );
+      }
+      // Se a planilha aberta já trouxe MO+encargos (montante), não reinjeta piso CCT.
+      if (!usouPlanilhaAberta) {
+        const enriquecido = enriquecerItensComInsumos(
+          itensSelecionados,
+          insumos,
+        );
+        itensSelecionados = enriquecido.itens;
+        if (enriquecido.aplicados.length > 0) {
+          alertas.push(
+            `Insumos aplicados: ${enriquecido.aplicados.slice(0, 8).join(", ")}${
+              enriquecido.aplicados.length > 8 ? "…" : ""
+            }.`,
+          );
+        }
+      } else {
+        alertas.push(
+          "Insumos CCT de salário/encargos não reinjetados: custo já veio do montante da planilha aberta.",
+        );
+      }
+      if (insumos.params && insumos.params.status !== "confirmed") {
+        alertas.push(
+          "Há parâmetros do bid ainda não confirmados — revise antes de precificar.",
+        );
+      }
+    } catch (pricingErr) {
+      console.error("Falha ao aplicar insumos do bid:", pricingErr);
+      alertas.push(
+        "Itens do edital gerados, mas a aplicação de CCT/cargos falhou.",
+      );
+    }
 
     const lacunas = Array.from(
       new Set(todasLacunas),
@@ -1065,22 +1302,87 @@ export async function POST(req: Request) {
       alertas.push(`Lacuna no edital: ${lacuna}`);
     }
 
-    const estrategia = semItens
-      ? "Não foi possível identificar itens para dimensionar. Revise o texto do edital."
-      : `${objetoIA ? `${objetoIA} ` : ""}A IA identificou ${itensSelecionados.length} itens e funções no edital. Valide quantidades, preços e periodicidades antes da proposta.`;
+    const funcoesNomes = itensSelecionados
+      .filter((i) => i.grupo === "MAO_DE_OBRA")
+      .map((i) => String(i.funcao || i.item || i.nome || "").trim())
+      .filter(Boolean);
+
+    let briefingComercial = await gerarBriefingComercialIA({
+      apiKey,
+      titulo,
+      cliente: null,
+      objetoIA,
+      lacunas,
+      itens: itensSelecionados,
+      trechoDocs: textoEdital,
+    });
+
+    if (!briefingComercial) {
+      briefingComercial = briefingFallback({
+        objetoIA,
+        titulo,
+        qtdItens: itensSelecionados.length,
+        funcoes: funcoesNomes,
+        lacunas,
+        alertas,
+        semItens,
+      });
+    }
+
+    const estrategia =
+      sinteseResumoEscopo(briefingComercial) ||
+      (semItens
+        ? "Não foi possível identificar itens para dimensionar. Revise o texto do edital."
+        : `${objetoIA ? `${objetoIA} ` : ""}A IA identificou ${itensSelecionados.length} itens e funções no edital. Valide quantidades, preços e periodicidades antes da proposta.`);
 
     const premissas = [
+      ...(briefingComercial.pontos_atencao.length
+        ? briefingComercial.pontos_atencao.slice(0, 8)
+        : []),
       "Quantidades e periodicidades não informadas no edital permanecem pendentes.",
       "Preços vêm do catálogo da empresa (preço zero não é considerado) e devem ser revisados antes da proposta.",
       "Itens identificados não representam uma composição final de custos.",
-    ];
+    ].slice(0, 20);
 
     const totais = totaisItens(itensSelecionados);
+    const precoComercial = usouPlanilhaAberta
+      ? calcularPrecoComercialMensal(itensSelecionados, {
+          despesas_adm_pct:
+            (pricingParams as { despesas_adm_pct?: number | null } | null)
+              ?.despesas_adm_pct ?? FORMACAO_SEGURO_DEFAULT.despesas_adm_pct,
+          impostos_pct:
+            (pricingParams as { impostos_pct?: number | null } | null)
+              ?.impostos_pct ?? FORMACAO_SEGURO_DEFAULT.impostos_pct,
+          lucro_pct:
+            (pricingParams as { lucro_pct?: number | null } | null)?.lucro_pct ??
+            FORMACAO_SEGURO_DEFAULT.lucro_pct,
+        })
+      : null;
+    const valorEstimadoSalvar =
+      precoComercial && precoComercial.preco_comercial_mensal > 0
+        ? precoComercial.preco_comercial_mensal
+        : totais.estimado > 0
+          ? totais.estimado
+          : null;
 
     /* ---------- Salvar ---------- */
 
-    // Se a IA não achou nada, não sobrescreve o que já estava salvo.
-    if (!semItens) {
+    // Sempre persiste o briefing; itens só sobrescrevem se a IA achou algo.
+    {
+      const { data: previo } = await supabase
+        .from("edital_dimensionamentos")
+        .select("itens, valor_total_estimado")
+        .eq("edital_id", editalId)
+        .eq("tenant_id", tenantId!)
+        .maybeSingle();
+
+      const itensPrevios = extrairItensSalvos(previo?.itens);
+      const itensParaSalvar = semItens ? itensPrevios : itensSelecionados;
+      const totaisSalvar = totaisItens(itensParaSalvar);
+      const valorSalvar = semItens
+        ? previo?.valor_total_estimado ?? null
+        : valorEstimadoSalvar;
+
       const registro = {
         edital_id: editalId,
         tenant_id: tenantId!,
@@ -1089,13 +1391,12 @@ export async function POST(req: Request) {
           versao: 1,
           resumo_escopo: estrategia,
           premissas,
-          itens: itensSelecionados,
-          totais,
+          briefing_comercial: briefingComercial,
+          itens: itensParaSalvar,
+          totais: totaisSalvar,
+          formacao_comercial: semItens ? undefined : precoComercial,
         },
-        valor_total_estimado:
-          totais.estimado > 0
-            ? totais.estimado
-            : null,
+        valor_total_estimado: valorSalvar,
       };
 
       const { error: saveError } = await supabase
@@ -1128,6 +1429,7 @@ export async function POST(req: Request) {
       sem_itens_compativeis: semItens,
       alertas,
       lacunas,
+      pricing_params: pricingParams,
       documentos: {
         total: dadosDocumentos.quantidadeDocumentos,
         lidos: dadosDocumentos.quantidadeLidos,
@@ -1138,12 +1440,11 @@ export async function POST(req: Request) {
         estrategia,
         resumo_escopo: estrategia,
         premissas,
+        briefing_comercial: briefingComercial,
         itens: itensSelecionados,
         totais,
-        valor_total_estimado:
-          totais.estimado > 0
-            ? totais.estimado
-            : null,
+        valor_total_estimado: valorEstimadoSalvar,
+        formacao_comercial: precoComercial,
       },
     });
   } catch (error) {

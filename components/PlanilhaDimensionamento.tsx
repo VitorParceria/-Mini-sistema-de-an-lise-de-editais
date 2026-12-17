@@ -15,6 +15,7 @@ import {
   type ItemUniversal,
   type PeriodicidadeCusto,
 } from "@/lib/dimensionamento";
+import { calcularPrecoComercialMensal } from "@/lib/formacao-comercial";
 import ChatDimensionamento from "@/components/chatdimensionamento";
 
 /* =========================================================
@@ -127,9 +128,18 @@ export default function PlanilhaDimensionamento({
   const [loadedEditalId, setLoadedEditalId] = useState<string | null>(null);
   const [salvando, setSalvando] = useState(false);
   const [exportando, setExportando] = useState(false);
+  const [exportandoNovati, setExportandoNovati] = useState(false);
+  const [exportandoVolumetria, setExportandoVolumetria] = useState(false);
+  const [exportandoPlanilhaAberta, setExportandoPlanilhaAberta] =
+    useState(false);
   const [gerando, setGerando] = useState(false);
+  const [aplicandoInsumos, setAplicandoInsumos] = useState(false);
   const [erro, setErro] = useState("");
   const [sucesso, setSucesso] = useState("");
+  const [despesasPct, setDespesasPct] = useState(0);
+  const [impostosPct, setImpostosPct] = useState(0);
+  const [lucroPct, setLucroPct] = useState(0);
+  const [pricingStatus, setPricingStatus] = useState<string | null>(null);
 
   // Estado anterior à última alteração feita pelo assistente (para o "Desfazer")
   const [itensAnteriores, setItensAnteriores] =
@@ -138,11 +148,38 @@ export default function PlanilhaDimensionamento({
   const [chatAberto, setChatAberto] = useState(false);
 
   const isLoading = loading || loadedEditalId !== editalId;
-  const ocupado = salvando || exportando || gerando;
+  const ocupado =
+    salvando ||
+    exportando ||
+    exportandoNovati ||
+    exportandoVolumetria ||
+    exportandoPlanilhaAberta ||
+    gerando ||
+    aplicandoInsumos;
 
   /* =========================================================
      CARREGAMENTO DOS DADOS
   ========================================================= */
+
+  const carregarParametrosBid = useCallback(async () => {
+    try {
+      const res = await fetch(
+        `/api/editais/${encodeURIComponent(editalId)}/pricing-params`,
+        { cache: "no-store" }
+      );
+      const data = await res.json();
+      if (!res.ok || !data.success || !data.params) {
+        setPricingStatus(null);
+        return;
+      }
+      setPricingStatus(data.params.status ?? null);
+      setDespesasPct(Number(data.params.despesas_adm_pct ?? 0) || 0);
+      setImpostosPct(Number(data.params.impostos_pct ?? 0) || 0);
+      setLucroPct(Number(data.params.lucro_pct ?? 0) || 0);
+    } catch {
+      setPricingStatus(null);
+    }
+  }, [editalId]);
 
   const buscarDados = useCallback(async () => {
     const res = await fetch(
@@ -184,6 +221,7 @@ export default function PlanilhaDimensionamento({
       setResumoEscopo(dados.resumo);
       setPremissas(dados.premissas);
       setItensAnteriores(null);
+      await carregarParametrosBid();
     } catch (e) {
       setErro(
         e instanceof Error
@@ -196,7 +234,7 @@ export default function PlanilhaDimensionamento({
       setLoadedEditalId(editalId);
       setLoading(false);
     }
-  }, [buscarDados, editalId]);
+  }, [buscarDados, carregarParametrosBid, editalId]);
 
   useEffect(() => {
     let ativo = true;
@@ -238,6 +276,17 @@ export default function PlanilhaDimensionamento({
       ativo = false;
     };
   }, [buscarDados, editalId]);
+
+  // Guia da 1ª análise (e outros) podem regenerar fora deste componente.
+  useEffect(() => {
+    const onRefresh = () => {
+      void carregar();
+    };
+    window.addEventListener("bidmaster:dimensionamento", onRefresh);
+    return () => {
+      window.removeEventListener("bidmaster:dimensionamento", onRefresh);
+    };
+  }, [carregar]);
 
   /* =========================================================
      EDIÇÃO DOS ITENS
@@ -366,7 +415,7 @@ export default function PlanilhaDimensionamento({
       // Se a IA não encontrar itens, preserva a planilha atual.
       if (data.sem_itens_compativeis) {
         setErro(
-          "A IA não identificou itens neste edital. A planilha atual foi mantida. Veja os alertas abaixo.",
+          "A IA não identificou itens nesta oportunidade. A planilha atual foi mantida. Veja os alertas abaixo.",
         );
 
         return;
@@ -454,6 +503,196 @@ export default function PlanilhaDimensionamento({
      EXPORTAÇÃO PARA EXCEL
   ========================================================= */
 
+  async function aplicarInsumos() {
+    setAplicandoInsumos(true);
+    setErro("");
+    setSucesso("");
+    try {
+      const res = await fetch(
+        `/api/editais/${encodeURIComponent(editalId)}/aplicar-insumos`,
+        { method: "POST" }
+      );
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || "Falha ao aplicar insumos.");
+      }
+      const dim = data.dimensionamento;
+      setItens(
+        Array.isArray(dim?.itens) ? dim.itens.map(normalizarItem) : []
+      );
+      await carregarParametrosBid();
+      const lista = Array.isArray(data.aplicados) ? data.aplicados : [];
+      setSucesso(
+        lista.length
+          ? `Insumos aplicados: ${lista.slice(0, 10).join(", ")}${lista.length > 10 ? "…" : ""}`
+          : "Insumos reaplicados (nada novo a acrescentar)."
+      );
+      if (pricingStatus && pricingStatus !== "confirmed") {
+        setAlertas((prev) => [
+          ...prev.filter((a) => !a.includes("não confirmados")),
+          "Parâmetros do bid ainda não confirmados — o preço fica provisório.",
+        ]);
+      }
+    } catch (e) {
+      setErro(
+        e instanceof Error ? e.message : "Erro ao aplicar insumos."
+      );
+    } finally {
+      setAplicandoInsumos(false);
+    }
+  }
+
+  async function exportarNovati(format: "xlsx" | "csv" = "xlsx") {
+    setExportandoNovati(true);
+    setErro("");
+    setSucesso("");
+    try {
+      const preparados = itens.map(prepararItemParaSalvar);
+      const res = await fetch(
+        `/api/editais/${encodeURIComponent(editalId)}/export-novati`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            format,
+            dimensionamento: montarDimensionamento(preparados),
+          }),
+        }
+      );
+      if (!res.ok) {
+        let mensagem = `Não foi possível exportar Novati (erro ${res.status}).`;
+        try {
+          const data = await res.json();
+          mensagem = data.error || mensagem;
+        } catch {
+          /* ignore */
+        }
+        throw new Error(mensagem);
+      }
+      const arquivo = await res.blob();
+      const url = window.URL.createObjectURL(arquivo);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `novati_carga_${editalId}.${format === "csv" ? "csv" : "xlsx"}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+      setSucesso(
+        "Carga Novati gerada (layout BidMaster V1). Ajuste o mapa se a Seguro enviar o template oficial."
+      );
+    } catch (e) {
+      setErro(
+        e instanceof Error ? e.message : "Erro inesperado ao exportar Novati."
+      );
+    } finally {
+      setExportandoNovati(false);
+    }
+  }
+
+  async function exportarVolumetria() {
+    setExportandoVolumetria(true);
+    setErro("");
+    setSucesso("");
+    try {
+      const preparados = itens.map(prepararItemParaSalvar);
+      const res = await fetch(
+        `/api/editais/${encodeURIComponent(editalId)}/export-volumetria`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            dimensionamento: montarDimensionamento(preparados),
+          }),
+        }
+      );
+      if (!res.ok) {
+        let mensagem = `Não foi possível exportar a volumetria (erro ${res.status}).`;
+        try {
+          const data = await res.json();
+          mensagem = data.error || mensagem;
+        } catch {
+          /* ignore */
+        }
+        throw new Error(mensagem);
+      }
+      const arquivo = await res.blob();
+      const url = window.URL.createObjectURL(arquivo);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `volumetria_${editalId}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+      setSucesso(
+        "Planilha de volumetria gerada (função/local/escala/qtd — sem custos)."
+      );
+    } catch (e) {
+      setErro(
+        e instanceof Error
+          ? e.message
+          : "Erro inesperado ao exportar volumetria."
+      );
+    } finally {
+      setExportandoVolumetria(false);
+    }
+  }
+
+  async function exportarPlanilhaAberta(aplicarNoDim = true) {
+    setExportandoPlanilhaAberta(true);
+    setErro("");
+    setSucesso("");
+    try {
+      const preparados = itens.map(prepararItemParaSalvar);
+      const res = await fetch(
+        `/api/editais/${encodeURIComponent(editalId)}/export-planilha-aberta`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            aplicar: aplicarNoDim,
+            dimensionamento: montarDimensionamento(preparados),
+          }),
+        }
+      );
+      if (!res.ok) {
+        let mensagem = `Não foi possível gerar a planilha aberta (erro ${res.status}).`;
+        try {
+          const data = await res.json();
+          mensagem = data.error || mensagem;
+        } catch {
+          /* ignore */
+        }
+        throw new Error(mensagem);
+      }
+      const montanteHdr = res.headers.get("X-Total-Montante");
+      const arquivo = await res.blob();
+      const url = window.URL.createObjectURL(arquivo);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `planilha_aberta_${editalId}.xlsx`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+      if (aplicarNoDim) await carregar();
+      setSucesso(
+        montanteHdr
+          ? `Planilha aberta gerada (custo MO ≈ R$ ${Number(montanteHdr).toLocaleString("pt-BR", { minimumFractionDigits: 2 })})${aplicarNoDim ? " e aplicada no dimensionamento." : "."}`
+          : "Planilha aberta gerada."
+      );
+    } catch (e) {
+      setErro(
+        e instanceof Error
+          ? e.message
+          : "Erro inesperado ao gerar planilha aberta."
+      );
+    } finally {
+      setExportandoPlanilhaAberta(false);
+    }
+  }
+
   async function exportarExcel() {
     setExportando(true);
     setErro("");
@@ -473,6 +712,11 @@ export default function PlanilhaDimensionamento({
             titulo: tituloEdital ?? null,
             valorEstimado: valorEstimado ?? null,
             dimensionamento: montarDimensionamento(preparados),
+            parametros: {
+              despesas_pct: despesasPct,
+              impostos_pct: impostosPct,
+              lucro_pct: lucroPct,
+            },
           }),
         },
       );
@@ -521,13 +765,21 @@ export default function PlanilhaDimensionamento({
 
   const totais = totaisItens(itens);
   const valorEdital = paraNumeroOuNull(valorEstimado);
+  const formacao = calcularPrecoComercialMensal(itens, {
+    despesas_adm_pct: despesasPct,
+    impostos_pct: impostosPct,
+    lucro_pct: lucroPct,
+  });
 
   /* =========================================================
      INTERFACE
   ========================================================= */
 
   return (
-    <div className="flex flex-col gap-6 xl:flex-row xl:items-stretch">
+    <div
+      id="secao-dimensionamento"
+      className="flex scroll-mt-6 flex-col gap-6 xl:flex-row xl:items-stretch"
+    >
       <section className="min-w-0 flex-1 space-y-6 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm dark:border-slate-800 dark:bg-slate-900">
         <header className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
           <div>
@@ -548,7 +800,7 @@ export default function PlanilhaDimensionamento({
               disabled={ocupado || isLoading}
               className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
             >
-              {gerando ? "Lendo o edital..." : "Gerar com IA"}
+              {gerando ? "Lendo os documentos..." : "Gerar com IA"}
             </button>
 
             <button
@@ -562,11 +814,55 @@ export default function PlanilhaDimensionamento({
 
             <button
               type="button"
+              onClick={() => void aplicarInsumos()}
+              disabled={ocupado || isLoading}
+              className="rounded-xl bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
+              title="Aplica CCT, encargos, benefícios e kits de cargos nos itens"
+            >
+              {aplicandoInsumos ? "Aplicando..." : "Aplicar insumos"}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void exportarVolumetria()}
+              disabled={ocupado || isLoading}
+              className="rounded-xl bg-sky-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-sky-800 disabled:opacity-50"
+              title="Planilha simples pós-bid: função, local, escala e quantidade de postos (sem custos)"
+            >
+              {exportandoVolumetria
+                ? "Gerando volumetria..."
+                : "Exportar volumetria"}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void exportarPlanilhaAberta(true)}
+              disabled={ocupado || isLoading}
+              className="rounded-xl bg-cyan-800 px-4 py-2.5 text-sm font-semibold text-white hover:bg-cyan-900 disabled:opacity-50"
+              title="Exige volumetria confirmada. Gera custo (CCT + encargos) e aplica no dimensionamento"
+            >
+              {exportandoPlanilhaAberta
+                ? "Gerando planilha aberta..."
+                : "Gerar planilha aberta"}
+            </button>
+
+            <button
+              type="button"
               onClick={() => void exportarExcel()}
               disabled={ocupado || isLoading}
               className="rounded-xl bg-violet-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-violet-800 disabled:opacity-50"
             >
               {exportando ? "Exportando..." : "Exportar para Excel"}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void exportarNovati("xlsx")}
+              disabled={ocupado || isLoading}
+              className="rounded-xl bg-orange-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-orange-700 disabled:opacity-50"
+              title="Gera arquivo de carga para precificação no Novati (layout BidMaster V1)"
+            >
+              {exportandoNovati ? "Gerando Novati..." : "Exportar Novati"}
             </button>
 
             <button
@@ -699,7 +995,7 @@ export default function PlanilhaDimensionamento({
               {itens.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-slate-300 p-6 text-center text-sm text-slate-500 dark:border-slate-700">
                   Nenhum item no dimensionamento. Clique em &quot;Gerar com IA&quot;
-                  para a leitura do edital ou adicione um item manualmente.
+                  para a leitura dos documentos ou adicione um item manualmente.
                 </div>
               ) : (
                 <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-700">
@@ -770,7 +1066,7 @@ export default function PlanilhaDimensionamento({
                                   className="mt-1 block max-w-56 text-xs text-slate-500"
                                   title={item.trecho_origem ?? ""}
                                 >
-                                  Edital
+                                  Documento
                                   {item.pagina_origem
                                     ? `, p. ${item.pagina_origem}`
                                     : ""}
@@ -937,7 +1233,7 @@ export default function PlanilhaDimensionamento({
 
                   {valorEdital !== null && (
                     <p className="mt-1 text-xs text-slate-500">
-                      Valor do edital: {brl(valorEdital)}
+                      Valor da oportunidade: {brl(valorEdital)}
                     </p>
                   )}
                 </div>
@@ -988,6 +1284,30 @@ export default function PlanilhaDimensionamento({
                   Os totais somam apenas itens com quantidade e preço informados.
                 </p>
               )}
+
+              <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-4 dark:border-indigo-900 dark:bg-indigo-950/30">
+                <div className="flex flex-col gap-1 sm:flex-row sm:items-start sm:justify-between">
+                  <div>
+                    <p className="text-sm font-semibold text-indigo-900 dark:text-indigo-200">
+                      Preço comercial estimado
+                    </p>
+                    <p className="mt-1 text-xs text-indigo-800/80 dark:text-indigo-300/80">
+                      Por dentro (DA {despesasPct}% + tributos {impostosPct}% + lucro{" "}
+                      {lucroPct}%): {brl(formacao.preco_final_mensal)}
+                      {formacao.addons_mensal > 0
+                        ? ` + add-ons ${brl(formacao.addons_mensal)}`
+                        : ""}
+                      {pricingStatus ? ` · status: ${pricingStatus}` : ""}.
+                    </p>
+                  </div>
+                  <p className="text-2xl font-bold text-indigo-700 dark:text-indigo-300">
+                    {brl(formacao.preco_comercial_mensal)}
+                    <span className="ml-1 text-xs font-semibold text-indigo-500">
+                      /mês
+                    </span>
+                  </p>
+                </div>
+              </div>
             </section>
           </>
         )}

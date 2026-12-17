@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import { useEffect, useState, useCallback } from "react";
 import { useParams } from "next/navigation";
@@ -6,9 +6,16 @@ import Link from "next/link";
 import { createClient } from "@/lib/supabase/client";
 import Nav from "@/components/Nav";
 
-// Import da função de geração em Word (.docx)
 import { gerarDocumentoProposta } from "./utils/exportDocx";
-import { CommercialProposalInput } from "./types/proposal";
+import { gerarDocumentoPropostaTecnica } from "./utils/exportDocxTecnica";
+import PropostaResumoHtml from "./PropostaResumoHtml";
+import { getTenantId } from "@/lib/tenant";
+import { normalizarItem, type ItemUniversal } from "@/lib/dimensionamento";
+import { carregarInsumosBid } from "@/lib/aplicar-insumos-bid";
+import {
+  montarRascunhoProposta,
+  type RascunhoProposta,
+} from "@/lib/montar-proposta-do-bid";
 
 type BidDetail = {
   id: string;
@@ -63,6 +70,10 @@ export default function PropostaPage() {
   const [versaoSelecionadaId, setVersaoSelecionadaId] = useState<string>("");
   const [salvandoVersao, setSalvandoVersao] = useState(false);
   const [gerandoDocx, setGerandoDocx] = useState(false);
+  const [gerandoTecnica, setGerandoTecnica] = useState(false);
+  const [rascunho, setRascunho] = useState<RascunhoProposta | null>(null);
+  const [prazoMeses, setPrazoMeses] = useState(12);
+  const [avisoRascunho, setAvisoRascunho] = useState<string | null>(null);
 
   const rawId = params?.id;
   const editalId = Array.isArray(rawId) ? rawId[0] : rawId;
@@ -104,7 +115,8 @@ export default function PropostaPage() {
         }
 
         setBid(bidData as BidDetail);
-        let custoInicial = Number(bidData.estimated_value) || 0;
+        let custoInicial = 0;
+        let nomeCliente = "Cliente";
 
         if (bidData.client_id) {
           const { data: clientData } = await supabase
@@ -114,6 +126,7 @@ export default function PropostaPage() {
             .single();
 
           if (clientData?.name) {
+            nomeCliente = clientData.name;
             setClientName(clientData.name);
           }
         }
@@ -128,18 +141,50 @@ export default function PropostaPage() {
           setCompany(profileData as CompanyProfile);
         }
 
+        let itensDim: ItemUniversal[] = [];
+        let resumoEscopo = "";
+        let premissas: string[] = [];
+
         try {
-          const res = await fetch("/api/chat-edital/dimensionamento", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ editalId }),
-          });
+          const res = await fetch(
+            `/api/chat-edital/dimensionamento?editalId=${encodeURIComponent(editalId)}`,
+            { cache: "no-store" }
+          );
           const dimData = await res.json();
-          if (dimData.success && dimData.dimensionamento?.valor_total_estimado) {
-            custoInicial = Number(dimData.dimensionamento.valor_total_estimado);
+          if (dimData.success && dimData.dimensionamento) {
+            itensDim = Array.isArray(dimData.dimensionamento.itens)
+              ? dimData.dimensionamento.itens.map(normalizarItem)
+              : [];
+            resumoEscopo = dimData.dimensionamento.resumo_escopo ?? "";
+            premissas = Array.isArray(dimData.dimensionamento.premissas)
+              ? dimData.dimensionamento.premissas
+              : [];
+            if (dimData.dimensionamento.valor_total_estimado) {
+              custoInicial = Number(dimData.dimensionamento.valor_total_estimado);
+            }
           }
         } catch (dimErr) {
           console.error("Erro ao buscar dimensionamento:", dimErr);
+        }
+
+        const tenantId = await getTenantId(supabase);
+        if (tenantId) {
+          const insumos = await carregarInsumosBid(supabase, tenantId, editalId);
+          const draft = montarRascunhoProposta({
+            cliente: nomeCliente,
+            objeto: bidData.title,
+            itens: itensDim,
+            resumoEscopo,
+            premissas,
+            insumos,
+            prazoMeses,
+          });
+          setRascunho(draft);
+          setAvisoRascunho(
+            draft.tecnica.alertas.length ? draft.tecnica.alertas.join(" ") : null
+          );
+          if (draft.valorGlobal > 0) custoInicial = draft.valorGlobal;
+          else if (draft.valorMensal > 0) custoInicial = draft.valorMensal * prazoMeses;
         }
 
         setValorBase(custoInicial);
@@ -154,7 +199,7 @@ export default function PropostaPage() {
     }
 
     void fetchBidData();
-  }, [editalId, supabase, fetchVersoes]);
+  }, [editalId, supabase, fetchVersoes, prazoMeses]);
 
   const handleSalvarVersao = async () => {
     if (!editalId) return;
@@ -167,13 +212,15 @@ export default function PropostaPage() {
 
     setSalvandoVersao(true);
     try {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
+      const tenantId = await getTenantId(supabase);
+      if (!tenantId) {
+        alert("Empresa não identificada.");
+        return;
+      }
 
       const { error } = await supabase.from("proposta_versoes").insert({
         edital_id: editalId,
-        tenant_id: user?.id,
+        tenant_id: tenantId,
         nome_versao: nomeVersao,
         valor_base: valorBase,
         margem_bdi: 0,
@@ -207,62 +254,85 @@ export default function PropostaPage() {
     }
   };
 
-  // Função para exportar a proposta formatada em Word (.docx)
+  const obterRascunhoAtual = async (): Promise<RascunhoProposta | null> => {
+    if (!bid || !editalId) return null;
+    if (rascunho && rascunho.prazoMeses === prazoMeses) return rascunho;
+
+    const tenantId = await getTenantId(supabase);
+    if (!tenantId) return rascunho;
+
+    const res = await fetch(
+      `/api/chat-edital/dimensionamento?editalId=${encodeURIComponent(editalId)}`,
+      { cache: "no-store" }
+    );
+    const dimData = await res.json();
+    const itensDim = Array.isArray(dimData?.dimensionamento?.itens)
+      ? dimData.dimensionamento.itens.map(normalizarItem)
+      : [];
+    const insumos = await carregarInsumosBid(supabase, tenantId, editalId);
+    const draft = montarRascunhoProposta({
+      cliente: clientName,
+      objeto: bid.title,
+      itens: itensDim,
+      resumoEscopo: dimData?.dimensionamento?.resumo_escopo ?? "",
+      premissas: Array.isArray(dimData?.dimensionamento?.premissas)
+        ? dimData.dimensionamento.premissas
+        : [],
+      insumos,
+      prazoMeses,
+    });
+    setRascunho(draft);
+    return draft;
+  };
+
   const handleBaixarDocx = async () => {
     if (!bid) return;
 
     setGerandoDocx(true);
     try {
-      const valorNumerico = parseFloat(valorGlobal) || valorBase || 0;
-
-      const proposalData: CommercialProposalInput = {
-        cliente: clientName,
-        objeto: bid.title,
-        prazoMeses: 36,
-        itens: [
-          {
-            id: "1",
-            cargo: "Vigilante / Posto de Segurança",
-            quantidade: 1,
-            salarioBase: valorNumerico > 0 ? valorNumerico / 36 : 2500,
-            periculosidadePercentual: 0.3,
-            encargosSociaisPercentual: 0.82,
-            tipoJornada: "12h Diurna",
-          },
-        ],
-        custosInsumos: {
-          alimentacaoUnitaria: 22.5,
-          diasAlimentacaoMes: 15.25,
-          planoSaudeUnitario: 350,
-          caixaAssistenciaUnitaria: 50,
-          valeTransporteUnitario: 200,
-          seguroDeVidaUnitario: 30,
-          treinamentoUnitario: 65,
-          uniformesEPIsUnitario: 120,
-          comunicacaoMovelUnitario: 80,
-        },
-        veiculos: [],
-        bdi: {
-          administracaoCentral: 0.0983,
-          reajusteAnual: 0.07,
-          despesasFinanceiras: 0.022,
-          lucro: 0.0491,
-        },
-        tributos: {
-          cofins: 0.03,
-          pis: 0.0065,
-          iss: 0.05,
-          csll: 0.01,
-          irpj: 0.01,
-        },
-      };
-
-      await gerarDocumentoProposta(proposalData);
+      const draft = await obterRascunhoAtual();
+      if (!draft) {
+        alert("Não foi possível montar o rascunho. Verifique o dimensionamento.");
+        return;
+      }
+      await gerarDocumentoProposta(draft.comercial, {
+        quadroValores: draft.quadroValores,
+        resumoPorLocal: draft.resumoPorLocal,
+        addonsResumo: draft.addonsResumo,
+        valorMensalSugerido: draft.valorMensal,
+        valorGlobal: draft.valorGlobal,
+        formacao: draft.formacao,
+        condicoesPagamento,
+        validadeProposta,
+        uf: draft.tecnica.uf,
+        cct: draft.tecnica.cct,
+      });
     } catch (err) {
       console.error("Erro ao gerar DOCX:", err);
       alert("Houve um erro ao gerar o arquivo em Word.");
     } finally {
       setGerandoDocx(false);
+    }
+  };
+
+  const handleBaixarTecnica = async () => {
+    if (!bid) return;
+    setGerandoTecnica(true);
+    try {
+      const draft = await obterRascunhoAtual();
+      if (!draft) {
+        alert("Não foi possível montar o rascunho técnico.");
+        return;
+      }
+      await gerarDocumentoPropostaTecnica(draft.tecnica, {
+        empresa: company?.razao_social,
+        cnpj: company?.cnpj,
+      });
+    } catch (err) {
+      console.error("Erro ao gerar técnica:", err);
+      alert("Houve um erro ao gerar a proposta técnica.");
+    } finally {
+      setGerandoTecnica(false);
     }
   };
 
@@ -291,13 +361,13 @@ export default function PropostaPage() {
         <Nav />
         <main className="flex-1 p-8">
           <p className="font-semibold text-red-600 dark:text-red-400">
-            Edital não encontrado para gerar proposta.
+            Oportunidade não encontrada para gerar proposta.
           </p>
           <Link
-            href="/editais"
+            href="/oportunidades"
             className="mt-4 inline-block text-blue-600 dark:text-blue-400 hover:underline"
           >
-            ← Voltar para editais
+            ← Voltar para as oportunidades
           </Link>
         </main>
       </div>
@@ -310,12 +380,12 @@ export default function PropostaPage() {
         <Nav />
       </div>
 
-      <main className="mx-auto max-w-4xl flex-1 space-y-6 overflow-y-auto px-4 py-8 text-slate-900 dark:text-slate-100 sm:px-8 lg:px-12 print:m-0 print:max-w-none print:p-0">
+      <main className="mx-auto max-w-6xl flex-1 space-y-6 overflow-y-auto px-4 py-8 text-slate-900 dark:text-slate-100 sm:px-8 lg:px-12 print:m-0 print:max-w-none print:p-0">
         {/* Barra superior de ações e versões */}
         <div className="flex flex-col gap-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-sm transition-colors print:hidden">
           <div className="flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-center">
             <Link
-              href={`/editais/${bid.id}`}
+              href={`/oportunidades/${bid.id}`}
               className="text-sm font-semibold text-blue-600 dark:text-blue-400 hover:underline"
             >
               ← Voltar para os detalhes
@@ -328,16 +398,25 @@ export default function PropostaPage() {
                 disabled={salvandoVersao}
                 className="rounded-xl border border-blue-600 dark:border-blue-500 px-4 py-2 text-sm font-semibold text-blue-600 dark:text-blue-400 transition hover:bg-blue-50 dark:hover:bg-blue-950/50 disabled:opacity-50"
               >
-                {salvandoVersao ? "A guardar..." : "💾 Guardar Versão"}
+                {salvandoVersao ? "A guardar..." : "Guardar versão"}
               </button>
 
               <button
                 type="button"
-                onClick={handleBaixarDocx}
+                onClick={() => void handleBaixarTecnica()}
+                disabled={gerandoTecnica}
+                className="rounded-xl bg-sky-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-sky-700 disabled:opacity-50"
+              >
+                {gerandoTecnica ? "Gerando..." : "Rascunho técnico (.docx)"}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleBaixarDocx()}
                 disabled={gerandoDocx}
                 className="rounded-xl bg-emerald-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-50"
               >
-                {gerandoDocx ? "Gerando Word..." : "📄 Exportar em Word (.docx)"}
+                {gerandoDocx ? "Gerando..." : "Rascunho comercial (.docx)"}
               </button>
 
               <button
@@ -348,6 +427,34 @@ export default function PropostaPage() {
                 Imprimir / PDF
               </button>
             </div>
+          </div>
+
+          {avisoRascunho && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+              {avisoRascunho}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600 dark:text-slate-300">
+            <label className="font-semibold">
+              Prazo (meses)
+              <input
+                type="number"
+                min={1}
+                value={prazoMeses}
+                onChange={(e) => {
+                  const n = Number(e.target.value);
+                  setPrazoMeses(Number.isFinite(n) && n > 0 ? n : 12);
+                }}
+                className="ml-2 w-20 rounded-lg border border-slate-300 bg-white px-2 py-1 dark:border-slate-700 dark:bg-slate-800"
+              />
+            </label>
+            {rascunho && (
+              <span>
+                Mensal sugerido: {formatBRL(rascunho.valorMensal)}
+                {" · "}Status params: {rascunho.pricingStatus ?? "—"}
+              </span>
+            )}
           </div>
 
           <div className="flex flex-col items-start justify-between gap-4 border-t border-slate-100 dark:border-slate-800 pt-3 sm:flex-row sm:items-center">
@@ -396,7 +503,7 @@ export default function PropostaPage() {
                 GPTW Certificada 2025
               </span>
               <p className="mt-1 text-[11px] text-slate-500">
-                Ref: Processo 01/2026[cite: 9]
+                Ref: {bid.id.slice(0, 8).toUpperCase()}
               </p>
             </div>
           </div>
@@ -408,7 +515,7 @@ export default function PropostaPage() {
                 Empresa Proponente
               </p>
               <p className="mt-1 font-bold text-slate-900">
-                {company?.razao_social || "SEGURO SEGURANÇA LTDA"}[cite: 24]
+                {company?.razao_social || "SEGURO SEGURANÇA LTDA"}
               </p>
               <p className="text-xs text-slate-600">
                 CNPJ: {company?.cnpj || "17.036.171/0001-73"}
@@ -422,7 +529,7 @@ export default function PropostaPage() {
               <p className="text-xs text-slate-600">
                 Data Limite:{" "}
                 {bid.deadline
-                  ? new Date(bid.deadline).toLocaleDateString("pt-BR")
+                  ? new Date(bid.deadline).toLocaleDateString("pt-BR", { timeZone: "UTC" })
                   : "N/A"}
               </p>
             </div>
@@ -437,6 +544,18 @@ export default function PropostaPage() {
                 className="mt-1 w-full border-b border-dashed border-slate-300 bg-transparent font-semibold text-slate-900 focus:border-blue-600 focus:outline-none print:border-none"
               />
             </div>
+            {rascunho?.tecnica.uf || rascunho?.tecnica.cct ? (
+              <div className="md:col-span-2">
+                <p className="text-xs font-bold uppercase text-slate-400">
+                  UF / CCT
+                </p>
+                <p className="mt-1 text-sm font-semibold text-slate-800">
+                  {[rascunho.tecnica.uf, rascunho.tecnica.cct]
+                    .filter(Boolean)
+                    .join(" — ")}
+                </p>
+              </div>
+            ) : null}
           </div>
 
           <div className="space-y-4 text-sm leading-relaxed text-slate-700">
@@ -450,26 +569,39 @@ export default function PropostaPage() {
               tecnologia integrada e excelência operacional.
             </p>
             <p>
-              O valor global estimado para a presente proposta, contemplando
-              todos os encargos diretos, indiretos e tributos incidentes, é
-              consolidado abaixo:
+              O quadro RESUMO abaixo detalha os postos por local (função,
+              horário, quantidade, valor unitário comercial, reserva técnica e
+              total). O consolidado mensal e global fecha a proposta.
             </p>
+          </div>
 
-            {/* Bloco de Destaque do Valor Global */}
-            <div className="rounded-xl border border-yellow-200 bg-yellow-50/60 p-6 text-center print:bg-slate-50">
-              <span className="block text-xs font-extrabold uppercase tracking-wider text-yellow-800">
-                Valor Global Consolidado da Proposta
-              </span>
-              <div className="mt-2 flex items-center justify-center gap-2">
-                <span className="text-2xl font-extrabold text-slate-950">R$</span>
-                <input
-                  type="number"
-                  step="0.01"
-                  value={valorGlobal}
-                  onChange={(e) => setValorGlobal(e.target.value)}
-                  className="w-64 rounded-lg border border-yellow-300 bg-white px-4 py-1 text-center text-2xl font-extrabold text-slate-950 shadow-inner focus:outline-none focus:ring-2 focus:ring-yellow-500 print:border-none print:bg-transparent"
-                />
-              </div>
+          {rascunho ? (
+            <PropostaResumoHtml rascunho={rascunho} />
+          ) : (
+            <p className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-600">
+              Carregando quadro RESUMO a partir do dimensionamento…
+            </p>
+          )}
+
+          {/* Ajuste manual do valor global (versão / envio) */}
+          <div className="rounded-xl border border-yellow-200 bg-yellow-50/60 p-5 print:bg-slate-50">
+            <span className="block text-xs font-extrabold uppercase tracking-wider text-yellow-800">
+              Valor global para versão / envio (editável)
+            </span>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <span className="text-xl font-extrabold text-slate-950">R$</span>
+              <input
+                type="number"
+                step="0.01"
+                value={valorGlobal}
+                onChange={(e) => setValorGlobal(e.target.value)}
+                className="w-64 rounded-lg border border-yellow-300 bg-white px-4 py-1 text-center text-xl font-extrabold text-slate-950 shadow-inner focus:outline-none focus:ring-2 focus:ring-yellow-500 print:border-none print:bg-transparent"
+              />
+              {rascunho ? (
+                <span className="text-xs text-slate-500">
+                  Sugerido pelo motor: {formatBRL(rascunho.valorGlobal)}
+                </span>
+              ) : null}
             </div>
           </div>
 
@@ -503,15 +635,15 @@ export default function PropostaPage() {
             <div className="space-y-2 pt-12 text-center border-t border-slate-100">
               <div className="mx-auto w-64 border-b border-slate-400 pb-1">
                 <p className="text-sm font-bold text-slate-900">
-                  {company?.nome_completo || "Flávia Dantas / Wagner Rocha"}[cite: 18, 62]
+                  {company?.nome_completo || "Responsável comercial"}
                 </p>
               </div>
               <p className="mt-1 text-xs font-semibold text-slate-700">
-                {company?.cargo || "Coordenação Comercial / Gestão Operacional"}{" "}
-                — CNPJ: {company?.cnpj || "17.036.171/0001-73"}[cite: 18, 24, 62]
+                {company?.cargo || "Coordenação Comercial"}
+                {company?.cnpj ? ` — CNPJ: ${company.cnpj}` : ""}
               </p>
               <p className="text-[11px] font-medium text-yellow-700">
-                Felicidade é viver SEGURO — www.seguro.srv.br | 0800 123 2423[cite: 9]
+                Rascunho BidMaster — revisar antes do envio ao cliente
               </p>
             </div>
           </div>

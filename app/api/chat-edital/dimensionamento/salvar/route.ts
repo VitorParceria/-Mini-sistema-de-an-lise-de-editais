@@ -136,6 +136,25 @@ export async function POST(request: Request) {
 
     const valorTotalEstimado = totais.estimado > 0 ? totais.estimado : null;
 
+    const { data: previo } = await supabase
+      .from("edital_dimensionamentos")
+      .select("itens")
+      .eq("edital_id", editalId)
+      .eq("tenant_id", tenantId)
+      .maybeSingle();
+
+    const briefingPrevio =
+      previo?.itens &&
+      typeof previo.itens === "object" &&
+      !Array.isArray(previo.itens)
+        ? (previo.itens as { briefing_comercial?: unknown }).briefing_comercial
+        : undefined;
+
+    const briefingNovo =
+      payload.briefing_comercial && typeof payload.briefing_comercial === "object"
+        ? payload.briefing_comercial
+        : briefingPrevio;
+
     // MESMO formato da geração: objeto { itens: [...] } na coluna `itens`.
     const registro = {
       edital_id: editalId,
@@ -145,6 +164,7 @@ export async function POST(request: Request) {
         versao: 1,
         resumo_escopo: resumoEscopo,
         premissas,
+        ...(briefingNovo ? { briefing_comercial: briefingNovo } : {}),
         itens,
         totais,
       },

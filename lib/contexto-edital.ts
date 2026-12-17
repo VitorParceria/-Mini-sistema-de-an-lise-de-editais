@@ -61,8 +61,14 @@ export async function carregarContextoEdital(
   const documentos: DocumentoParaLeitura[] = [];
 
   if (edital.file_path) {
+    const nomeDoPath = edital.file_path.split("/").pop() || "documento-principal";
+    // Remove UUID_ prefix comum do upload: <uuid>_NomeReal.ext
+    const nomeLimpo = nomeDoPath.replace(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_/i,
+      ""
+    );
     documentos.push({
-      nome: "Documento principal.pdf",
+      nome: nomeLimpo || nomeDoPath,
       caminho: edital.file_path,
       principal: true,
     });

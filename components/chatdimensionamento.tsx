@@ -37,7 +37,7 @@ type Props<T extends object> = {
 const SUGESTOES = [
   "Quais itens estão sem preço?",
   "Quais itens são EPIs?",
-  "Resuma o escopo deste edital",
+  "Resuma o escopo desta oportunidade",
 ];
 
 export default function ChatDimensionamento<T extends object>({
